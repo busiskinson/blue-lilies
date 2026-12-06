@@ -1,0 +1,872 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blue Lilies</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; cursor: pointer; }
+</style>
+<script type="importmap">
+{ "imports": {
+    "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<script type="module">
+// A round bouquet of big deep-blue lilies, pink stargazers, white daisies and baby's breath on a thick deep-green stem, painted in 3D: every petal is a solid surface
+// with brush strokes on top, glowing white fuzz on its edges, pale streaks and dark spots in the
+// throat, and long stamens. The stem grows, buds form and paint themselves in, the flowers open,
+// the bouquet slowly turns six full times, then everything fades out and loops. Click to replay.
+// Debug: add ?t=SECONDS to the URL to freeze the animation at that moment.
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+
+// ---------------------------------------------------------------- helpers
+function rng(seed) {
+  let s = seed >>> 0;
+  const r = () => {
+    s = (s + 0x6D2B79F5) >>> 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  r.range = (a, b) => a + (b - a) * r();
+  r.normal = () => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+  return r;
+}
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+const ease = x => (x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x));
+const easeOut = x => (x <= 0 ? 0 : x >= 1 ? 1 : 1 - (1 - x) ** 3);
+const V3 = (x, y, z) => new THREE.Vector3(x, y, z);
+
+// ---------------------------------------------------------------- timeline (seconds)
+const T = { stem: 0.2, stemDur: 2.4, leaf: 1.2, leafDur: 2.0, budDur: 1.8, paint: 2.2,
+            openDur: 4.2, rot: 3.0, rotDur: 92.0, turns: 6, fade: 95.6, fadeDur: 2.6 };
+const LOOP = T.fade + T.fadeDur + 0.4;
+
+// Slow, smooth turning: the spray barely moves while the flowers bloom, eases up to a gentle
+// steady speed (about 15 s per turn), and eases to a stop after exactly T.turns full turns.
+// Speed follows smooth ramps at both ends; the angle is its integral, kept in a lookup table.
+const SPIN_TABLE = (() => {
+  const N = 2000, RAMP = 0.16, tab = new Float32Array(N + 1);
+  const speed = u => ease(u / RAMP) * ease((1 - u) / RAMP);
+  for (let i = 1; i <= N; i++) tab[i] = tab[i - 1] + (speed((i - 0.5) / N)) / N;
+  for (let i = 0; i <= N; i++) tab[i] /= tab[N];
+  return tab;
+})();
+function spinAngle(t) {
+  const u = clamp((t - T.rot) / T.rotDur, 0, 1) * (SPIN_TABLE.length - 1);
+  const i = Math.min(Math.floor(u), SPIN_TABLE.length - 2), k = u - i;
+  return (SPIN_TABLE[i] + (SPIN_TABLE[i + 1] - SPIN_TABLE[i]) * k) * T.turns * Math.PI * 2;
+}
+
+// ---------------------------------------------------------------- colours
+// petal surface (linear RGB): deep navy base -> deep blue body -> brighter blue rim
+const LILY_C = {
+  base: [0.001, 0.004, 0.11], mid: [0.002, 0.010, 0.27], rim: [0.008, 0.035, 0.52],
+  throat: [0.30, 0.50, 1.0], back: [0.002, 0.007, 0.13],
+};
+// pink stargazer lily: yellow star in the throat, hot pink body, paler pink rim, crimson spots
+const STAR_C = {
+  base: [0.62, 0.50, 0.03], mid: [0.72, 0.02, 0.17], rim: [0.92, 0.30, 0.46],
+  throat: [0.95, 0.80, 0.08], back: [0.50, 0.03, 0.14], spot: [0.16, 0.0, 0.03],
+};
+const STROKE = [0.012, 0.045, 0.45];
+const FUZZ = [0.78, 0.88, 1.0];
+const SPARK = [0.45, 0.65, 1.0];
+const STEM_COLOR = '#0a3d18';        // deep green
+const LEAF_COLOR = '#08361a';
+const STEM_HATCH = [0.012, 0.10, 0.03];
+
+// ---------------------------------------------------------------- lily geometry
+// Six long pointed petals (three outer, three inner). Each flower starts as a closed bud and
+// opens into a wide star whose tips roll back. The surface is evaluated on the GPU.
+const PETAL_LEN = 1.25, BASE_R = 0.05;
+const PETALS = [];
+for (const az of [0, 2.094, 4.189]) PETALS.push({ az, ls: 1.00, hw: 0.28, th0: 1.00, curl: 1.30, delay: 0.00 });
+for (const az of [1.047, 3.142, 5.236]) PETALS.push({ az, ls: 0.94, hw: 0.34, th0: 0.90, curl: 1.22, delay: 0.12 });
+// daisies: two rings of slim strap petals around a golden centre, opening almost flat
+const DAISY_N = 14;
+const DAISY_PETALS = [];
+for (let i = 0; i < DAISY_N; i++) DAISY_PETALS.push({ az: i * 2 * Math.PI / DAISY_N, ls: 0.62, hw: 0.11, th0: 1.32, curl: 0.22, delay: 0.00 });
+for (let i = 0; i < DAISY_N; i++) DAISY_PETALS.push({ az: (i + 0.5) * 2 * Math.PI / DAISY_N, ls: 0.56, hw: 0.10, th0: 1.16, curl: 0.18, delay: 0.10 });
+function daisyWidth(u) {          // slim strap: quick start, even width, rounded tip
+  return clamp(u / 0.12, 0, 1) ** 0.5 * Math.sqrt(clamp(1 - (Math.max(u - 0.82, 0) / 0.18) ** 2, 0, 1));
+}
+
+function petalWidth(u) {          // thin claw at the base, widest at 40%, long sharp tip
+  return u < 0.4 ? clamp(u / 0.4, 0, 1) ** 0.6 : clamp((1 - u) / 0.6, 0, 1) ** 1.05;
+}
+
+const NG = 65;
+function centerline(op, p, tab) {
+  const ds = 1 / (NG - 1);
+  let r = 0, y = 0, ps = 0, pc = 0;
+  for (let i = 0; i < NG; i++) {
+    const g = i * ds;
+    const closed = 0.6 - 1.2 * g;                    // bud: swells, then the tips close
+    const opened = p.th0 + p.curl * g ** 2.2;        // open: wide star, tips roll back
+    const a = closed + (opened - closed) * op;
+    const s = Math.sin(a), c = Math.cos(a);
+    if (i) { r += (s + ps) * 0.5 * ds; y += (c + pc) * 0.5 * ds; }
+    tab.th[i] = a; tab.r[i] = r; tab.y[i] = y;
+    ps = s; pc = c;
+  }
+}
+
+const PETAL_VS = `
+#define PETAL_LEN ${PETAL_LEN.toFixed(4)}
+#define BASE_R ${BASE_R.toFixed(4)}
+attribute float pu;
+attribute float pv;
+attribute float pout;
+attribute float plift;
+attribute float porder;
+attribute float ppetal;
+attribute vec3 pcol;
+uniform sampler2D tab;
+#ifndef NP
+#define NP 6
+#endif
+uniform vec4 petalA[NP];
+uniform float scale;
+uniform float progress;
+uniform float lineGain;
+uniform vec3 camLocal;
+varying vec3 vCol;
+varying float vU;
+varying float vV;
+varying float vSide;
+varying float vShade;
+float pwidth(float u) {
+#ifdef DAISY
+  return pow(clamp(u / 0.12, 0.0, 1.0), 0.5) * sqrt(clamp(1.0 - pow(max(u - 0.82, 0.0) / 0.18, 2.0), 0.0, 1.0));
+#else
+  return u < 0.4 ? pow(clamp(u / 0.4, 0.0, 1.0), 0.6) : pow(clamp((1.0 - u) / 0.6, 0.0, 1.0), 1.05);
+#endif
+}
+vec3 tabAt(float u, float row) {
+  float f = clamp(u, 0.0, 1.0) * 64.0;
+  float i0 = min(floor(f), 63.0);
+  float k = f - i0;
+  float y = (row + 0.5) / float(NP);
+  vec3 a = texture2D(tab, vec2((i0 + 0.5) / 65.0, y)).rgb;
+  vec3 b = texture2D(tab, vec2((i0 + 1.5) / 65.0, y)).rgb;
+  return mix(a, b, k);
+}
+void main() {
+  int i = int(ppetal + 0.5);
+  vec4 P = petalA[i];
+  float az = P.x, ls = P.y, hw = P.z, op = P.w;
+  vec3 c = tabAt(pu, float(i));
+  float L = PETAL_LEN * ls * scale;
+  float ca = cos(az), sa = sin(az);
+  float rc = BASE_R * scale + L * c.y;
+  float yc = L * c.z;
+  float ct = cos(c.x), st = sin(c.x);
+  float av = abs(pv);
+  float av3 = av * av * av;
+  float sg = pv < 0.0 ? -1.0 : (pv > 0.0 ? 1.0 : 0.0);
+  vec3 n = vec3(ct * ca, -st, ct * sa);
+  float w = L * hw * pwidth(pu) * (0.55 + 0.45 * min(op, 1.0));
+  w *= 1.0 + 0.11 * sin(pu * 38.0 + az * 3.0) * av3;                     // ruffled, wavy edge
+  float lat = pv * w + sg * pout * scale;                                  // hairs reach past the edge
+  // edges curve up toward the inside, with a soft channel down the middle
+  float cup = 0.2 * w * pv * pv + 0.09 * w * sin(pu * 26.0 + az) * av3 - plift * scale;
+  vec3 p = vec3(rc * ca - lat * sa, yc, rc * sa + lat * ca) - cup * n;
+  float f = dot(n, camLocal);
+  vSide = f;                                                               // < 0: we see the inside
+  vec3 ld = normalize(camLocal + vec3(-0.5, 0.7, 0.2));
+  vShade = 0.5 + 0.5 * abs(dot(n, ld));
+  vU = pu; vV = pv;
+  float vis = clamp((progress * 1.25 - porder) * 8.0, 0.0, 1.0);          // strokes appear one by one
+  vCol = lineGain * pcol * vis * (f >= 0.0 ? 0.55 + 0.45 * f : 0.75 + 0.35 * (-f));
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+}`;
+
+// Solid petal surface: deep blue, brighter rim, pale streaks and dark spots in the throat.
+const PETAL_MESH_FS = `
+uniform float progress;
+uniform vec3 cBase;
+uniform vec3 cMid;
+uniform vec3 cRim;
+uniform vec3 cThroat;
+uniform vec3 cBack;
+uniform vec3 cSpot;
+varying float vU;
+varying float vV;
+varying float vSide;
+varying float vShade;
+varying vec3 vCol;
+float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+void main() {
+  float u = vU, v = vV, av = abs(v);
+  if (hash(floor(vec2(u * 70.0, v * 22.0))) > progress * 1.25 - 0.05) discard;   // paints itself in
+  vec3 col = mix(cBase, cMid, smoothstep(0.0, 0.7, u));
+  col = mix(col, cRim, smoothstep(0.55, 1.0, av) * 0.65);
+  col *= 0.8 + 0.2 * sin(v * 70.0 + hash(vec2(floor(v * 35.0), 1.0)) * 6.28);    // brushed texture
+  float st = (1.0 - smoothstep(0.06, 0.5, u)) * exp(-pow(v / 0.42, 2.0))
+           * (0.45 + 0.55 * sin(v * 34.0 + hash(vec2(floor(v * 17.0), 3.0)) * 6.28));
+  col = mix(col, cThroat, clamp(st, 0.0, 1.0) * 0.85);                            // pale throat streaks
+  vec2 g = vec2(u * 26.0, v * 8.0);
+  vec2 id = floor(g);
+  vec2 fr = fract(g) - 0.5;
+  vec2 o = vec2(hash(id), hash(id + 7.3)) - 0.5;
+  float d = length((fr - o * 0.5) * vec2(1.0, 0.6));
+  float spot = step(hash(id + 2.1), 0.42) * step(0.1, u) * step(u, 0.62) * step(av, 0.82)
+             * smoothstep(0.2, 0.11, d);
+  col = mix(col, cSpot, spot);                                              // dark spots
+  if (vSide > 0.0) col = mix(col, cBack, 0.5);                                    // duller outside
+  gl_FragColor = vec4(col * vShade, 1.0);
+}`;
+const COLOR_FS = `varying vec3 vCol; void main() { gl_FragColor = vec4(vCol, 1.0); }`;
+
+// sample layers in petal coordinates
+function newLayer() { return { u: [], v: [], out: [], lift: [], pi: [], order: [], col: [], idx: [] }; }
+function pushPoint(L, u, v, out, lift, pi, order, rgb, k) {
+  L.u.push(u); L.v.push(v); L.out.push(out); L.lift.push(lift); L.pi.push(pi); L.order.push(order);
+  L.col.push(rgb[0] * k, rgb[1] * k, rgb[2] * k);
+}
+function petalMeshLayer(np = 6, NU = 48, NV = 16) {
+  const L = newLayer();
+  for (let pi = 0; pi < np; pi++) {
+    const start = L.u.length;
+    for (let a = 0; a <= NU; a++) {
+      for (let b = 0; b <= NV; b++) pushPoint(L, a / NU, -1 + 2 * b / NV, 0, 0, pi, 0, [0, 0, 0], 0);
+    }
+    for (let a = 0; a < NU; a++) {
+      for (let b = 0; b < NV; b++) {
+        const i0 = start + a * (NV + 1) + b, i1 = i0 + NV + 1;
+        L.idx.push(i0, i1, i0 + 1, i0 + 1, i1, i1 + 1);
+      }
+    }
+  }
+  return L;
+}
+function petalStrokeLayer(seed, o = {}) {
+  const R = rng(seed);
+  const L = newLayer();
+  const K = 8;
+  const width = o.width || petalWidth, nStroke = o.strokes || 300, nHair = o.hairs || 230;
+  const strokeCol = o.strokeCol || STROKE, strokeK = o.strokeK ?? 0.24, hairK = o.hairK ?? 0.55;
+  for (let pi = 0; pi < (o.np || 6); pi++) {
+    for (let s = 0; s < nStroke; s++) {             // brush strokes along the petal
+      let u0;
+      do { u0 = R.range(0.03, 0.95); } while (R() > 0.25 + 0.75 * width(u0));
+      const v0 = R.range(-0.95, 0.95);
+      const len = R.range(0.06, 0.16), bend = R.normal() * 0.04, order = R() * 0.8;
+      const start = L.u.length;
+      for (let k = 0; k < K; k++) {
+        const kk = k / (K - 1);
+        const u = Math.min(0.995, u0 + len * kk), v = clamp(v0 + bend * kk, -1, 1);
+        const taper = Math.sin(Math.PI * (0.08 + 0.84 * kk)) ** 0.6;
+        pushPoint(L, u, v, 0, 0.004, pi, order, strokeCol, strokeK * taper * (0.5 + 0.5 * Math.abs(v)));
+        if (k) L.idx.push(start + k - 1, start + k);
+      }
+    }
+    for (const side of [-1, 1]) {                   // glowing white fuzz on both edges
+      for (let i = 0; i < nHair; i++) {
+        const u0 = 0.06 + 0.935 * (i + R()) / nHair;
+        const len = R.range(0.01, 0.075) * (0.6 + 0.7 * width(u0) + 0.3 * u0);
+        const lean = R.range(-0.01, 0.03), lift = R.normal() * 0.012;
+        const order = 0.5 + 0.5 * R();
+        const start = L.u.length;
+        for (let k = 0; k < 3; k++) {
+          const kk = k / 2;
+          pushPoint(L, Math.min(0.999, u0 + lean * kk), side, len * kk, lift * kk, pi, order,
+                    FUZZ, hairK * (1 - 0.8 * kk) * (0.6 + 0.4 * u0));
+          if (k) L.idx.push(start + k - 1, start + k);
+        }
+      }
+    }
+  }
+  return L;
+}
+function petalGeometry(L) {
+  const n = L.u.length;
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3));   // filled by the shader
+  const attr = (name, arr, k = 1) => g.setAttribute(name, new THREE.BufferAttribute(Float32Array.from(arr), k));
+  attr('pu', L.u); attr('pv', L.v); attr('pout', L.out); attr('plift', L.lift);
+  attr('porder', L.order); attr('ppetal', L.pi); attr('pcol', L.col, 3);
+  g.setIndex(L.idx);
+  return g;
+}
+const MESH_GEO = petalGeometry(petalMeshLayer());
+const STROKE_GEO = petalGeometry(petalStrokeLayer(7));
+const DAISY_MESH_GEO = petalGeometry(petalMeshLayer(DAISY_PETALS.length, 24, 6));
+const DAISY_STROKE_GEO = petalGeometry(petalStrokeLayer(13, { np: DAISY_PETALS.length, width: daisyWidth, strokes: 26, hairs: 26,
+  strokeCol: [0.16, 0.24, 0.6], strokeK: 0.2, hairK: 0.3 }));
+const STAR_STROKE_GEO = petalGeometry(petalStrokeLayer(29, { strokeCol: [0.55, 0.02, 0.14], strokeK: 0.26, hairK: 0.55 }));
+// white daisy with a cool tint: pale blue at the base, soft white body and rim, no spots
+const DAISY_C = {
+  base: [0.22, 0.30, 0.62], mid: [0.56, 0.60, 0.72], rim: [0.68, 0.72, 0.84],
+  throat: [0.46, 0.54, 0.86], back: [0.42, 0.46, 0.62], spot: [0.56, 0.60, 0.72],
+};
+function petalUniforms(C = LILY_C, np = 6) {
+  const tex = new THREE.DataTexture(new Float32Array(NG * np * 4), NG, np, THREE.RGBAFormat, THREE.FloatType);
+  tex.minFilter = tex.magFilter = THREE.NearestFilter;
+  return {
+    tab: { value: tex }, petalA: { value: Array.from({ length: np }, () => new THREE.Vector4()) },
+    scale: { value: 1 }, progress: { value: 0 }, lineGain: { value: 1 }, camLocal: { value: new THREE.Vector3(0, 0, 1) },
+    cBase: { value: new THREE.Vector3(...C.base) }, cMid: { value: new THREE.Vector3(...C.mid) },
+    cRim: { value: new THREE.Vector3(...C.rim) }, cThroat: { value: new THREE.Vector3(...C.throat) },
+    cBack: { value: new THREE.Vector3(...C.back) },
+    cSpot: { value: new THREE.Vector3(...(C.spot || C.base.map(x => x * 0.2))) },
+  };
+}
+const TAB = { th: new Float32Array(NG), r: new Float32Array(NG), y: new Float32Array(NG) };
+const _cam = new THREE.Vector3();
+const PETAL_SETS = { lily: PETALS, daisy: DAISY_PETALS };
+function updateFlowerUniforms(U, group, opening, scale, progress, kind) {
+  const data = U.tab.value.image.data;
+  PETAL_SETS[kind].forEach((p, i) => {
+    const op = Math.max(0, (opening - p.delay) / (1 - p.delay));        // inner petals open a beat later
+    centerline(op, p, TAB);
+    U.petalA.value[i].set(p.az, p.ls, p.hw, op);
+    for (let g = 0; g < NG; g++) {
+      const o = (i * NG + g) * 4;
+      data[o] = TAB.th[g]; data[o + 1] = TAB.r[g]; data[o + 2] = TAB.y[g];
+    }
+  });
+  U.tab.value.needsUpdate = true;
+  _cam.copy(camera.position); group.worldToLocal(_cam); _cam.normalize();
+  U.camLocal.value.copy(_cam);
+  U.scale.value = scale; U.progress.value = progress;
+}
+
+// ---------------------------------------------------------------- renderer, scene, camera
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+renderer.setSize(innerWidth, innerHeight);
+renderer.setClearColor(0x000000, 1);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.add(new THREE.HemisphereLight(0xa8c4ff, 0x061206, 0.9));
+const sun = new THREE.DirectionalLight(0xffffff, 1.6);
+sun.position.set(-2, 3, 4);
+scene.add(sun);
+
+const camera = new THREE.PerspectiveCamera(36, innerWidth / innerHeight, 0.1, 100);
+const VIEW = { cx: 0.0, cy: 0.45, w: 4.4, h: 6.0 };   // the bouquet's size on screen
+function placeCamera() {
+  camera.aspect = innerWidth / innerHeight;
+  const tv = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+  const dist = Math.max(VIEW.h / 2 / tv, VIEW.w / 2 / (tv * camera.aspect));
+  camera.position.set(VIEW.cx, VIEW.cy + 0.22 * dist, dist);   // a little above: see into the flowers
+  camera.lookAt(VIEW.cx, VIEW.cy, 0);
+  camera.updateProjectionMatrix();
+}
+placeCamera();
+
+const bouquet = new THREE.Group();
+scene.add(bouquet);
+
+// ---------------------------------------------------------------- layout
+// A round spray built for a full 360-degree turn: a big blue lily crowns the top, and below it
+// blue lilies, pink stargazer lilies and white daisies climb the stem on a golden-angle spiral,
+// each facing outward at its own height, packed close. The positions come from an offline solver
+// that checks every petal of every fully open flower: no two flowers touch (closest petals 0.19
+// apart), and no petal touches the stem, another flower's branch or a leaf. Sprigs of baby's
+// breath fill the gaps that are left, and closed buds hang below.
+const RING = (a, r, y) => [r * Math.sin(a), y, r * Math.cos(a)];          // azimuth a: 0 = front
+const OUT = (a, up) => [Math.sin(a), up, Math.cos(a)];
+const FLOWERS = [
+  { at: [0.0, 2.150, 0.0], face: OUT(0.0, 1.4), size: 1.0, bud: 2.00, open: 4.00, max: 1.0, spin: 0.000, top: true },
+  { at: RING(6.266, 1.010, 1.399), face: OUT(6.266, 0.288), size: 0.9, bud: 2.17, open: 4.25, max: 1.0, spin: 1.370 },
+  { star: true, at: RING(2.062, 0.712, 1.160), face: OUT(2.062, 0.529), size: 0.85, bud: 2.34, open: 4.50, max: 0.95, spin: 2.740 },
+  { daisy: true, at: RING(4.727, 1.087, 0.853), face: OUT(4.727, 0.454), size: 0.74, bud: 2.51, open: 4.75, max: 1.0, spin: 4.110 },
+  { daisy: true, at: RING(0.934, 0.799, 0.722), face: OUT(0.934, 0.599), size: 0.72, bud: 2.68, open: 5.00, max: 1.0, spin: 5.480 },
+  { at: RING(3.466, 0.990, 0.654), face: OUT(3.466, 0.486), size: 0.88, bud: 2.85, open: 5.25, max: 1.0, spin: 0.567 },
+  { star: true, at: RING(5.975, 0.874, 0.319), face: OUT(5.975, 0.392), size: 0.85, bud: 3.02, open: 5.50, max: 0.95, spin: 1.937 },
+  { daisy: true, at: RING(2.151, 0.848, 0.211), face: OUT(2.151, 0.602), size: 0.74, bud: 3.19, open: 5.75, max: 1.0, spin: 3.307 },
+  { at: RING(4.422, 0.714, 0.068), face: OUT(4.422, 0.687), size: 0.86, bud: 3.36, open: 6.00, max: 1.0, spin: 4.677 },
+  { daisy: true, at: RING(0.690, 0.801, -0.221), face: OUT(0.690, 0.604), size: 0.72, bud: 3.53, open: 6.25, max: 1.0, spin: 6.047 },
+  { star: true, at: RING(3.162, 0.636, -0.600), face: OUT(3.162, 0.568), size: 0.82, bud: 3.70, open: 6.50, max: 0.95, spin: 1.134 },
+  { daisy: true, at: RING(5.089, 1.063, -0.766), face: OUT(5.089, 0.446), size: 0.72, bud: 3.87, open: 6.75, max: 1.0, spin: 2.504 },
+  { daisy: true, at: RING(1.658, 0.801, -0.788), face: OUT(1.658, 0.605), size: 0.7, bud: 4.04, open: 7.00, max: 1.0, spin: 3.874 },
+  // closed buds hanging below
+  { at: RING(1.556, 0.827, -1.360), face: OUT(1.556, -1.456), size: 0.46, bud: 3.0, open: 6.0, max: 0.1, spin: 5.244 },
+  { at: RING(2.397, 0.814, -1.433), face: OUT(2.397, -1.256), size: 0.42, bud: 3.1, open: 6.0, max: 0.08, spin: 0.331 },
+  { at: RING(3.035, 1.004, -1.456), face: OUT(3.035, -1.363), size: 0.4, bud: 3.2, open: 6.0, max: 0.07, spin: 1.701 },
+];
+// baby's breath: centres of small round clusters (radius 0.17) that sit in the gaps between flowers
+const SPRIGS = [[0.052, 0.420, -0.598], [0.338, 1.220, -0.725], [-0.600, -0.620, 1.039], [0.580, 0.740, 0.155],
+  [-1.088, -0.780, -0.507], [0.423, -0.780, 0.906], [-0.574, -1.100, -0.819], [0.940, 1.620, -0.342],
+  [-0.500, 1.460, 0.866], [-0.254, 0.420, 0.544], [0.208, 1.620, -1.182], [0.338, -0.860, -0.725],
+  [-0.514, 1.220, -0.613], [-0.208, 0.500, 1.182]];
+
+// main stem up the middle to the top lily; a branch from it to every other flower
+const STEM_BOT = -2.2, STEM_TOP = 2.1;
+const MAIN = new THREE.CatmullRomCurve3([V3(0.0, STEM_BOT, 0.0), V3(0.05, -1.2, 0.03), V3(-0.03, -0.2, 0.0),
+                                         V3(0.02, 1.0, -0.02), V3(0.0, STEM_TOP, 0.0)]);
+FLOWERS.forEach(f => {                     // branch starts on the main stem a little below its flower
+  f.from = f.top ? 1 : clamp((f.at[1] - 0.75 - STEM_BOT) / (STEM_TOP - STEM_BOT), 0.06, 0.9);
+});
+const branches = FLOWERS.filter(f => f.from < 1).map(f => {
+  const a = MAIN.getPointAt(f.from);
+  const face = V3(...f.face).normalize();
+  const end = V3(...f.at).addScaledVector(face, -0.04);
+  const mid = a.clone().lerp(end, 0.5);
+  if (f.face[1] < -0.5) mid.y += 0.35;             // hanging buds: the branch arches over first
+  else mid.add(V3(0, 0.1, 0));
+  return { curve: new THREE.CatmullRomCurve3([a, mid, end]), radius: f.size > 0.8 ? 0.042 : 0.026 };
+});
+
+// ---------------------------------------------------------------- stems and leaves (solid + hatching)
+const stemMat = new THREE.MeshStandardMaterial({ color: STEM_COLOR, roughness: 0.75, metalness: 0 });
+const leafMat = new THREE.MeshStandardMaterial({ color: LEAF_COLOR, roughness: 0.7, metalness: 0, side: THREE.DoubleSide });
+const growing = [];      // { mesh, start, dur, count }
+function addTube(curve, radius, start, dur) {
+  const seg = 120, rad = 10;
+  const geo = new THREE.TubeGeometry(curve, seg, radius, rad, false);
+  const pos = geo.attributes.position, ctr = new THREE.Vector3();
+  for (let i = 0; i <= seg; i++) {                  // slightly thinner toward the top
+    curve.getPointAt(i / seg, ctr);
+    const k = 1 - 0.35 * i / seg;
+    for (let j = 0; j <= rad; j++) {
+      const id = i * (rad + 1) + j;
+      pos.setXYZ(id, ctr.x + (pos.getX(id) - ctr.x) * k, ctr.y + (pos.getY(id) - ctr.y) * k,
+                 ctr.z + (pos.getZ(id) - ctr.z) * k);
+    }
+  }
+  geo.computeVertexNormals();
+  const mesh = new THREE.Mesh(geo, stemMat);
+  bouquet.add(mesh);
+  growing.push({ mesh, start, dur, count: geo.index.count });
+}
+addTube(MAIN, 0.09, T.stem, T.stemDur);
+branches.forEach(b => addTube(b.curve, b.radius, T.stem + 0.9, 1.6));
+
+// thorns: small pointed spikes all around the stems, leaning upward, appearing as the stem grows
+const thorns = (() => {
+  const R = rng(91), list = [];
+  const add = (curve, radius, n, t0, dur, size) => {
+    for (let i = 0; i < n; i++) {
+      const s = clamp((i + 0.2 + 0.6 * R()) / n, 0.04, 0.94);
+      const p = curve.getPointAt(s), tg = curve.getTangentAt(s);
+      const ref = Math.abs(tg.y) < 0.9 ? V3(0, 1, 0) : V3(1, 0, 0);
+      const n1 = new THREE.Vector3().crossVectors(tg, ref).normalize();
+      const n2 = new THREE.Vector3().crossVectors(tg, n1).normalize();
+      const phi = R() * Math.PI * 2;
+      const out = n1.multiplyScalar(Math.cos(phi)).addScaledVector(n2, Math.sin(phi));
+      const r = radius * (1 - 0.35 * s);
+      const axis = out.clone().addScaledVector(tg, 0.75).normalize();          // leans up along the stem
+      const k = size * R.range(0.75, 1.25) * (1 - 0.3 * s);
+      list.push({ pos: p.addScaledVector(out, r * 0.7), axis, k, at: t0 + dur * s });
+    }
+  };
+  add(MAIN, 0.09, 46, T.stem, T.stemDur, 1.0);
+  branches.forEach(b => add(b.curve, b.radius, 6, T.stem + 0.9, 1.6, b.radius > 0.035 ? 0.7 : 0.5));
+  list.sort((a, b) => a.at - b.at);
+  const geo = new THREE.ConeGeometry(0.042, 0.2, 7);
+  geo.translate(0, 0.1, 0);                          // base at the stem surface
+  const mat = new THREE.MeshStandardMaterial({ color: '#2f9a45', emissive: '#0c4a1a', roughness: 0.5 });
+  const mesh = new THREE.InstancedMesh(geo, mat, list.length);
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), sc = new THREE.Vector3();
+  list.forEach((th, i) => {
+    q.setFromUnitVectors(V3(0, 1, 0), th.axis);
+    m.compose(th.pos, q, sc.setScalar(th.k));
+    mesh.setMatrixAt(i, m);
+  });
+  mesh.instanceMatrix.needsUpdate = true;
+  mesh.count = 0;
+  mesh.frustumCulled = false;
+  bouquet.add(mesh);
+  return { mesh, times: list.map(th => th.at) };
+})();
+
+// long leaves growing out of the main stem
+const LEAVES = [                   // long leaves all around the stem, so every side has some
+  { s: 0.10, dir: OUT(0.6, 0.6), len: 1.5, width: 0.16, droop: 0.45 },
+  { s: 0.16, dir: OUT(2.3, 0.7), len: 1.35, width: 0.15, droop: 0.4 },
+  { s: 0.22, dir: OUT(3.9, 0.65), len: 1.4, width: 0.15, droop: 0.42 },
+  { s: 0.30, dir: OUT(5.4, 0.8), len: 1.2, width: 0.13, droop: 0.35 },
+];
+const leafSurfaces = [];
+LEAVES.forEach((lf, li) => {
+  const base = MAIN.getPointAt(lf.s);
+  const d = V3(...lf.dir).normalize();
+  const side = V3(-d.z, 0, d.x).normalize();                 // across the leaf, horizontal
+  const lnrm = new THREE.Vector3().crossVectors(d, side).normalize();   // leaf surface normal
+  const NS = 40, NW = 6, pos = [], idx = [];
+  const at = (s, w) => {
+    const half = lf.width * Math.sin(Math.PI * Math.min(1, s) ** 0.7);
+    const p = base.clone().addScaledVector(d, lf.len * s);
+    p.y -= lf.droop * s * s;
+    p.addScaledVector(side, half * w);
+    p.addScaledVector(lnrm, 0.06 * (1 - w * w) * half / lf.width);    // a crease down the middle
+    return p;
+  };
+  for (let i = 0; i <= NS; i++) {
+    for (let j = 0; j <= NW; j++) { const p = at(i / NS, -1 + 2 * j / NW); pos.push(p.x, p.y, p.z); }
+  }
+  for (let i = 0; i < NS; i++) {
+    for (let j = 0; j < NW; j++) {
+      const a = i * (NW + 1) + j, b = a + NW + 1;
+      idx.push(a, b, a + 1, a + 1, b, b + 1);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+  const mesh = new THREE.Mesh(geo, leafMat);
+  bouquet.add(mesh);
+  growing.push({ mesh, start: T.leaf + 0.3 * li, dur: T.leafDur, count: idx.length });
+  leafSurfaces.push({ at, lnrm });
+});
+
+// hatching strokes over stems and leaves (lighter green lines, revealed as they grow)
+const HATCH_VS = `
+attribute float grow;
+attribute vec3 hcol;
+uniform float t;
+varying vec3 vCol;
+void main() {
+  vCol = grow <= t ? hcol : vec3(0.0);
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}`;
+const hatch = (() => {
+  const R = rng(31);
+  const pos = [], col = [], grow = [], idx = [];
+  const stroke = (pts, k, tStart) => {
+    const start = pos.length / 3;
+    pts.forEach((p, j) => {
+      pos.push(p.x, p.y, p.z);
+      grow.push(tStart);
+      const taper = Math.sin(Math.PI * (0.1 + 0.8 * j / (pts.length - 1))) ** 0.6;
+      col.push(STEM_HATCH[0] * k * taper, STEM_HATCH[1] * k * taper, STEM_HATCH[2] * k * taper);
+      if (j) idx.push(start + j - 1, start + j);
+    });
+  };
+  const tubeStrokes = (curve, radius, n, t0, dur) => {
+    for (let i = 0; i < n; i++) {
+      const s0 = R.range(0, 0.95), len = R.range(0.03, 0.08), phi = R.range(-Math.PI, Math.PI);   // all round
+      const pts = [];
+      for (let j = 0; j < 6; j++) {
+        const s = Math.min(1, s0 + len * j / 5), p = curve.getPointAt(s);
+        const tg = curve.getTangentAt(s);
+        const out = V3(0, 0, 1).addScaledVector(tg, -tg.z).normalize();
+        const sd = new THREE.Vector3().crossVectors(tg, out).normalize();
+        const r = radius * 1.08 * (1 - 0.35 * s);
+        pts.push(p.addScaledVector(out, Math.cos(phi) * r).addScaledVector(sd, Math.sin(phi) * r));
+      }
+      stroke(pts, R.range(0.6, 1.2), t0 + dur * s0);
+    }
+  };
+  tubeStrokes(MAIN, 0.09, 800, T.stem, T.stemDur);
+  branches.forEach(b => tubeStrokes(b.curve, b.radius, 160, T.stem + 0.9, 1.6));
+  leafSurfaces.forEach(({ at, lnrm }, li) => {
+    let sideSign = 1;
+    for (let i = 0; i < 260; i++) {
+      const s0 = R.range(0.02, 0.9), len = R.range(0.05, 0.12), w0 = R.range(-0.95, 0.95), drift = R.normal() * 0.08;
+      const pts = [];
+      for (let j = 0; j < 6; j++) {
+        const p = at(Math.min(1, s0 + len * j / 5), clamp(w0 + drift * j / 5, -1, 1));
+        p.addScaledVector(lnrm, 0.004 * sideSign);        // strokes on both faces of the leaf
+        pts.push(p);
+      }
+      stroke(pts, R.range(0.5, 1.0), T.leaf + 0.3 * li + T.leafDur * s0);
+      sideSign = -sideSign;
+    }
+  });
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('hcol', new THREE.Float32BufferAttribute(col, 3));
+  g.setAttribute('grow', new THREE.Float32BufferAttribute(grow, 1));
+  g.setIndex(idx);
+  const m = new THREE.ShaderMaterial({ vertexShader: HATCH_VS, fragmentShader: COLOR_FS, uniforms: { t: { value: 0 } },
+                                       transparent: true, blending: THREE.AdditiveBlending, depthWrite: false });
+  const obj = new THREE.LineSegments(g, m);
+  obj.frustumCulled = false;
+  bouquet.add(obj);
+  return obj;
+})();
+
+// ---------------------------------------------------------------- baby's breath
+// Each sprig: a thin stalk from the main stem, a few short green twigs at its end, and tiny
+// glowing white florets clustered on the twig tips. Sprigs come in after the flowers open.
+const BREATH_T = 6.2;
+const breath = (() => {
+  const R = rng(77), florets = [], pos = [], col = [], grow = [], idx = [];
+  const TWIG = [0.05, 0.16, 0.06];
+  SPRIGS.forEach((c, si) => {
+    const C = V3(...c), t0 = BREATH_T + 0.18 * si;
+    const base = V3(0, clamp(c[1] - 0.45, STEM_BOT + 0.2, STEM_TOP - 0.2), 0);
+    const mid = base.clone().lerp(C, 0.5).add(V3(0, 0.12, 0));
+    addTube(new THREE.CatmullRomCurve3([base, mid, C]), 0.013, t0, 0.8);
+    const outward = V3(c[0], 0.6, c[2]).normalize();
+    for (let k = 0; k < 6; k++) {
+      const d = outward.clone().add(V3(R.normal() * 0.6, R.normal() * 0.6, R.normal() * 0.6)).normalize();
+      const tip = C.clone().addScaledVector(d, R.range(0.06, 0.11));
+      const start = pos.length / 3;
+      pos.push(C.x, C.y, C.z, tip.x, tip.y, tip.z);
+      col.push(...TWIG, ...TWIG);
+      grow.push(t0 + 0.8, t0 + 0.8);
+      idx.push(start, start + 1);
+      const n = 4 + Math.floor(R() * 3);
+      for (let j = 0; j < n; j++) {
+        const p = tip.clone().add(V3(R.normal(), R.normal(), R.normal()).normalize().multiplyScalar(R.range(0.0, 0.04)));
+        florets.push({ p, s: R.range(0.7, 1.25), at: t0 + 0.9 + R() * 0.9 });
+      }
+    }
+  });
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('hcol', new THREE.Float32BufferAttribute(col, 3));
+  g.setAttribute('grow', new THREE.Float32BufferAttribute(grow, 1));
+  g.setIndex(idx);
+  const twigs = new THREE.LineSegments(g, new THREE.ShaderMaterial({ vertexShader: HATCH_VS, fragmentShader: COLOR_FS,
+    uniforms: { t: { value: 0 } }, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+  twigs.frustumCulled = false;
+  bouquet.add(twigs);
+  florets.sort((a, b) => a.at - b.at);
+  const mesh = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(0.017, 1),
+                                       new THREE.MeshBasicMaterial({ color: '#e6eeff' }), florets.length);
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), sc = new THREE.Vector3();
+  florets.forEach((fl, i) => { m.compose(fl.p, q, sc.setScalar(fl.s)); mesh.setMatrixAt(i, m); });
+  mesh.instanceMatrix.needsUpdate = true;
+  mesh.count = 0;
+  mesh.frustumCulled = false;
+  bouquet.add(mesh);
+  return { twigs, mesh, times: florets.map(fl => fl.at) };
+})();
+
+// ---------------------------------------------------------------- stamens (unit size, scaled per flower)
+const filamentMat = new THREE.MeshBasicMaterial({ color: '#5f8fff' });
+const antherMat = new THREE.MeshBasicMaterial({ color: '#dcecff' });
+const starFilMat = new THREE.MeshBasicMaterial({ color: '#c9d84a' });
+const DAISY_FLORET_MAT = new THREE.MeshBasicMaterial({ color: '#ffcf3a' });
+const starAntherMat = new THREE.MeshBasicMaterial({ color: '#e0601a' });
+function stamenParts(filamentMat, antherMat) {
+  const parts = [];
+  for (let i = 0; i < 6; i++) {
+    const a = i * Math.PI / 3 + 0.52, ca = Math.cos(a), sa = Math.sin(a);
+    const pts = [];
+    for (let j = 0; j <= 12; j++) {
+      const s = j / 12, r = 0.72 * s, y = 0.05 + 0.7 * s - 0.3 * s * s;   // long arching filaments
+      pts.push(V3(r * ca, y, r * sa));
+    }
+    const curve = new THREE.CatmullRomCurve3(pts);
+    parts.push({ geo: new THREE.TubeGeometry(curve, 24, 0.008, 5, false), mat: filamentMat });
+    const tip = pts[pts.length - 1];
+    const anther = new THREE.SphereGeometry(1, 10, 6);
+    anther.scale(0.09, 0.026, 0.026);
+    anther.rotateY(-a + Math.PI / 2);                 // lies across the filament tip
+    anther.translate(tip.x, tip.y, tip.z);
+    parts.push({ geo: anther, mat: antherMat });
+  }
+  const pistil = new THREE.CatmullRomCurve3([V3(0, 0.05, 0), V3(0.03, 0.34, 0), V3(0.06, 0.58, 0)]);
+  parts.push({ geo: new THREE.TubeGeometry(pistil, 20, 0.011, 6, false), mat: filamentMat });
+  const stig = new THREE.SphereGeometry(0.032, 10, 8);
+  stig.translate(0.06, 0.59, 0);
+  parts.push({ geo: stig, mat: antherMat });
+  return parts;
+}
+const STAMEN_PARTS = stamenParts(filamentMat, antherMat);
+const STAR_STAMEN_PARTS = stamenParts(starFilMat, starAntherMat);
+// daisy centre: a low golden dome studded with tiny florets in a sunflower spiral
+const DAISY_CENTER_PARTS = (() => {
+  const dome = new THREE.SphereGeometry(0.13, 28, 12, 0, Math.PI * 2, 0, Math.PI / 2);
+  dome.scale(1, 0.42, 1);
+  dome.translate(0, 0.02, 0);
+  const florets = [];
+  for (let i = 0; i < 90; i++) {
+    const r = 0.122 * Math.sqrt((i + 0.5) / 90), a = i * 2.39996;
+    const b = new THREE.SphereGeometry(0.011, 5, 4);
+    b.translate(r * Math.cos(a), 0.02 + 0.055 * Math.sqrt(Math.max(0, 1 - (r / 0.13) ** 2)) + 0.004, r * Math.sin(a));
+    florets.push(b);
+  }
+  return [
+    { geo: dome, mat: new THREE.MeshStandardMaterial({ color: '#d99a12', emissive: '#4a2a00', roughness: 0.8 }) },
+    { geo: mergeGeometries(florets), mat: DAISY_FLORET_MAT },        // one draw call for all florets
+  ];
+})();
+
+// ---------------------------------------------------------------- flowers
+const UP = V3(0, 1, 0);
+FLOWERS.forEach(f => {
+  const g = new THREE.Group();
+  g.position.set(...f.at);
+  g.quaternion.setFromUnitVectors(UP, V3(...f.face).normalize());
+  g.quaternion.multiply(new THREE.Quaternion().setFromAxisAngle(UP, f.spin));
+  f.kind = f.daisy ? 'daisy' : 'lily';
+  const np = PETAL_SETS[f.kind].length;
+  f.U = petalUniforms(f.star ? STAR_C : f.daisy ? DAISY_C : LILY_C, np);
+  f.U.lineGain.value = f.kind !== 'lily' ? 1.0 : f.size > 0.8 ? 1.0 : 0.4;
+  const defines = f.daisy ? { DAISY: '', NP: np } : {};
+  const meshMat = new THREE.ShaderMaterial({ vertexShader: PETAL_VS, fragmentShader: PETAL_MESH_FS,
+                                             uniforms: f.U, defines, side: THREE.DoubleSide, polygonOffset: true,
+                                             polygonOffsetFactor: 1, polygonOffsetUnits: 2 });
+  const strokeMat = new THREE.ShaderMaterial({ vertexShader: PETAL_VS, fragmentShader: COLOR_FS, uniforms: f.U, defines,
+                                               transparent: true, blending: THREE.AdditiveBlending, depthWrite: false });
+  const mesh = new THREE.Mesh(f.daisy ? DAISY_MESH_GEO : MESH_GEO, meshMat);
+  const lines = new THREE.LineSegments(f.star ? STAR_STROKE_GEO : f.daisy ? DAISY_STROKE_GEO : STROKE_GEO, strokeMat);
+  mesh.frustumCulled = lines.frustumCulled = false;
+  lines.renderOrder = 1;
+  f.stamens = new THREE.Group();
+  (f.daisy ? DAISY_CENTER_PARTS : f.star ? STAR_STAMEN_PARTS : STAMEN_PARTS).forEach(p => f.stamens.add(new THREE.Mesh(p.geo, p.mat)));
+  g.add(mesh, lines, f.stamens);
+  bouquet.add(g);
+  f.group = g;
+});
+
+function openingOf(f, t) {
+  if (t < f.open) return 0;
+  const end = f.open + T.openDur;
+  if (t < end) return ease((t - f.open) / T.openDur) * f.max;
+  return f.max * (1 + 0.025 * Math.sin((t - end) * 1.2 + f.spin));        // breathing once open
+}
+
+// ---------------------------------------------------------------- sparkles + faint stars
+const MAX_P = 160;
+const partGeo = new THREE.BufferGeometry();
+const partPos = new THREE.BufferAttribute(new Float32Array(MAX_P * 3), 3).setUsage(THREE.DynamicDrawUsage);
+const partCol = new THREE.BufferAttribute(new Float32Array(MAX_P * 3), 3).setUsage(THREE.DynamicDrawUsage);
+partGeo.setAttribute('position', partPos); partGeo.setAttribute('color', partCol);
+const particles = new THREE.Points(partGeo, new THREE.PointsMaterial({ size: 2.2, sizeAttenuation: false, vertexColors: true,
+  transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+particles.frustumCulled = false;
+scene.add(particles);
+let parts = [], partRng = rng(5);
+
+const starGeo = new THREE.BufferGeometry();
+{
+  const R = rng(3), n = 300, p = new Float32Array(n * 3), c = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    p[i * 3] = R.range(-16, 16); p[i * 3 + 1] = R.range(-12, 12); p[i * 3 + 2] = R.range(-20, -8);
+    const b = R() ** 3 * 0.5 + 0.02;
+    c[i * 3] = 0.75 * b; c[i * 3 + 1] = 0.85 * b; c[i * 3 + 2] = b;
+  }
+  starGeo.setAttribute('position', new THREE.BufferAttribute(p, 3));
+  starGeo.setAttribute('color', new THREE.BufferAttribute(c, 3));
+}
+scene.add(new THREE.Points(starGeo, new THREE.PointsMaterial({ size: 1.5, sizeAttenuation: false, vertexColors: true,
+  transparent: true, blending: THREE.AdditiveBlending, depthWrite: false })));
+
+// ---------------------------------------------------------------- post: soft glow on the bright fuzz + fade
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.38, 0.3, 0.62);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+const fadePass = new ShaderPass({
+  uniforms: { tDiffuse: { value: null }, fade: { value: 1 } },
+  vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+  fragmentShader: 'uniform sampler2D tDiffuse; uniform float fade; varying vec2 vUv; void main() { gl_FragColor = texture2D(tDiffuse, vUv) * fade; }',
+});
+composer.addPass(fadePass);
+
+addEventListener('resize', () => {
+  renderer.setSize(innerWidth, innerHeight);
+  composer.setSize(innerWidth, innerHeight);
+  placeCamera();
+});
+
+// ---------------------------------------------------------------- animation
+const frozen = new URLSearchParams(location.search).get('t');
+let t0 = performance.now(), lastT = 0;
+function restart() { t0 = performance.now(); lastT = 0; parts = []; partRng = rng(5); }
+renderer.domElement.addEventListener('click', restart);
+
+function stepParticles(t, dt) {
+  const R = partRng;
+  const open = FLOWERS.filter(f => f.kind === 'lily' && f.op > 0.6);
+  if (open.length && R() < dt * 9 && parts.length < MAX_P) {
+    const f = open[Math.floor(R() * open.length)];
+    const c = f.group.localToWorld(V3(0, PETAL_LEN * 0.4 * f.scale, 0));
+    parts.push({ x: c.x + R.normal() * 0.2, y: c.y + R.normal() * 0.2, z: c.z + 0.2,
+                 vx: R.normal() * 0.05, vy: R.range(0.12, 0.3), age: 0, life: R.range(2.5, 4.5) });
+  }
+  for (const p of parts) { p.x += (p.vx + Math.sin(t * 2 + p.y * 4) * 0.04) * dt; p.y += p.vy * dt; p.age += dt; }
+  parts = parts.filter(p => p.age < p.life);
+  const P = partPos.array, Cc = partCol.array;
+  parts.forEach((p, i) => {
+    P[i * 3] = p.x; P[i * 3 + 1] = p.y; P[i * 3 + 2] = p.z;
+    const g = 0.9 * Math.sin(clamp(p.age / p.life, 0, 1) * Math.PI) * (0.6 + 0.4 * Math.sin(t * 9 + p.x * 40));
+    Cc[i * 3] = SPARK[0] * g; Cc[i * 3 + 1] = SPARK[1] * g; Cc[i * 3 + 2] = SPARK[2] * g;
+  });
+  partGeo.setDrawRange(0, parts.length);
+  partPos.needsUpdate = partCol.needsUpdate = true;
+}
+
+function frame(now) {
+  let t = frozen !== null ? parseFloat(frozen) : ((now - t0) / 1000) % LOOP;
+  if (frozen === null && t < lastT) { restart(); t = 0; }
+  const dt = frozen !== null ? 0 : clamp(t - lastT, 0, 0.1);
+  lastT = t;
+
+  // the whole spray turns slowly and smoothly and sways a little
+  bouquet.rotation.y = spinAngle(t);                            // six slow, smooth full turns per loop
+  bouquet.rotation.z = 0.02 * Math.sin(t * 0.7);
+  bouquet.updateMatrixWorld(true);
+
+  // stems and leaves grow
+  for (const gr of growing) {
+    const k = ease((t - gr.start) / gr.dur);
+    gr.mesh.visible = k > 0;
+    gr.mesh.geometry.setDrawRange(0, Math.floor(k * gr.count / 6) * 6);
+  }
+  hatch.material.uniforms.t.value = t;
+  let nThorn = 0;
+  while (nThorn < thorns.times.length && thorns.times[nThorn] <= t) nThorn++;
+  thorns.mesh.count = nThorn;
+  breath.twigs.material.uniforms.t.value = t;
+  let nBreath = 0;
+  while (nBreath < breath.times.length && breath.times[nBreath] <= t) nBreath++;
+  breath.mesh.count = nBreath;
+
+  // flowers: a bud grows, paints itself in stroke by stroke, then opens
+  for (const f of FLOWERS) {
+    const b = (t - f.bud) / T.budDur;
+    f.group.visible = b > 0;
+    f.op = 0;
+    if (b <= 0) continue;
+    f.scale = f.size * (0.3 + 0.7 * easeOut(b));
+    f.op = openingOf(f, t);
+    const progress = clamp((t - f.bud) / T.paint, 0, 1);
+    updateFlowerUniforms(f.U, f.group, f.op, f.scale, progress, f.kind);
+    const k = f.op > 0.3 ? Math.min(1, (f.op - 0.3) / 0.5) : 0;
+    f.stamens.visible = k > 0;
+    f.stamens.scale.setScalar(PETAL_LEN * f.scale * Math.max(k, 0.01));
+  }
+  stepParticles(t, dt);
+
+  fadePass.uniforms.fade.value = 1 - ease((t - T.fade) / T.fadeDur);
+  composer.render();
+  adaptQuality(now);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// Slower PCs: if the frame rate stays low, render at a lower resolution so motion stays smooth.
+let qFrames = 0, qStart = 0;
+function adaptQuality(now) {
+  if (!qStart) qStart = now;
+  qFrames++;
+  if (now - qStart < 2000) return;
+  const fps = qFrames * 1000 / (now - qStart);
+  qFrames = 0; qStart = now;
+  const pr = renderer.getPixelRatio();
+  if (fps < 40 && pr > 0.75) {
+    const next = Math.max(0.75, pr - 0.25);
+    renderer.setPixelRatio(next);
+    composer.setPixelRatio(next);
+    renderer.setSize(innerWidth, innerHeight);
+    composer.setSize(innerWidth, innerHeight);
+  }
+}
+</script>
+</body>
+</html>
